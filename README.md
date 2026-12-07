@@ -9,7 +9,7 @@ The typical workflow is:
 
 1. **Combine gVCFs into a VDS** — `vds-from-gvcf.py`
 2. **Convert the VDS to an annotated MatrixTable** — `vds-to-mt.py`
-3. (Optional) **Export a single sample from the MatrixTable to VCF** — `mt-to-vcf-1sample.py`
+3. (Optional) **Export all or selected MatrixTable samples to VCF** — `mt-to-vcf.py`
 
 It requires the [Hail](https://hail.is/) library 
 (see `pyproject.toml` for the exact version).
@@ -132,26 +132,123 @@ Source fields are looked up as top-level VDS variant entry fields or inside `gvc
 The site and allele-specific `info` fields are computed with the gnomAD helpers
 `get_site_info_expr` and `get_as_info_expr`.
 
-## Export a single sample to VCF
+## Export a MatrixTable to VCF
 
-Use `mt-to-vcf-1sample.py` to extract one sample from a Hail MatrixTable and write it as a VCF file:
+Use `mt-to-vcf.py` to export all samples from a Hail MatrixTable. By default, the
+output is a folder of VCF shards, each with its own header and all selected samples.
+Shards split variants across files, so they are not separate files per sample:
 
 ```bash
-python3 mt-to-vcf-1sample.py path/to/input.mt path/to/output.vcf \
-  --sample-id SAMPLE_NAME
+python3 mt-to-vcf.py path/to/input.mt path/to/output.vcf.bgz
 ```
 
-The script filters the MatrixTable to the requested sample, drops the `gvcf_info` field, and exports the result to VCF.
+Use `--single-vcf` to write one VCF file for the selected dataset:
 
-This script is mostly used to extract a small VCF suitable for VEP annotation.
-Therefore, it does not filter variations for non-ref genotypes and preserves all variants, 
-even if in the exported sample they are in hom-ref.
+```bash
+python3 mt-to-vcf.py path/to/input.mt path/to/output.vcf.bgz --single-vcf
+```
+
+Optionally select samples using `--samples FILE`, exclude samples using
+`--blacklist FILE`, or combine both:
+
+```bash
+python3 mt-to-vcf.py path/to/input.mt path/to/subset.vcf.bgz \
+  --samples samples.txt --blacklist excluded-samples.txt
+```
+
+Each list is a UTF-8 text file containing one sample ID per line, without a header
+or comment syntax. Surrounding whitespace and blank lines are ignored; duplicate
+IDs are deduplicated. List files can be local paths or Hail-supported URIs.
+Sample order follows the MatrixTable rather than the list file.
+
+Every `--samples` ID must exist in the original MatrixTable; missing IDs stop the
+script with an error before export. Missing blacklist IDs produce warnings.
+When both lists are supplied, inclusion is applied first and exclusion takes
+precedence. Presence checks use the original MatrixTable, so a missing inclusion
+ID remains an error even if blacklisted. An empty inclusion list or a selection
+with no remaining samples is an error; an empty blacklist has no effect.
+
+The MatrixTable must have a single string column key named `s`. The script drops
+the `gvcf_info` row field if present and preserves all variant rows, including
+variants that are reference-only or entirely missing after selection. INFO
+annotations are retained from the input and are not recalculated for the subset.
+
+The output argument names a folder by default and a file with `--single-vcf`.
+Hail determines compression from the output suffix; use `.bgz` for block gzip
+compression in either mode. Existing local output paths are refused unless
+`--overwrite` is supplied. URI output handling is delegated to Hail.
+
+This script replaces `mt-to-vcf-1sample.py`; `--sample-id` has been removed. To
+export one sample, put its ID in a list file and use `--samples` with
+`--single-vcf`.
 
 ### Common options
 
-| Option                     | Description                                       |
-|----------------------------|---------------------------------------------------|
-| `--sample-id ID`           | Sample ID to extract (default: `NA18978`)         |
-| `--num-partitions N`       | Number of partitions for the export (default 500) |
-| `--overwrite`              | Overwrite an existing output VCF                  |
-| `-M`, `--spark-memory MEM` | Spark driver/executor memory (e.g. `16g`)         |
+| Option | Description |
+| --- | --- |
+| `--samples FILE` | Include only IDs listed in this file; missing IDs are errors |
+| `--blacklist FILE` | Exclude listed IDs; missing IDs produce warnings |
+| `--single-vcf` | Export one VCF file instead of a folder of shards |
+| `--num-partitions N` | Reduce partitions to at most N (default 500); never increases the count or guarantees exactly N shards |
+| `--overwrite` | Overwrite an existing output file or shard folder |
+| `--reference NAME` | Hail reference genome (default: `GRCh38`) |
+| `--tmp-dir PATH` | Hail/Spark temporary directory path or URI (default: `hail-tmp`) |
+| `-M`, `--spark-memory MEM` | Spark driver/executor memory (e.g. `16g`) |
+
+## Per-sample MatrixTable QC
+
+Use `mt-sampleqc.py` to calculate statistics for every sample and save a TSV table
+and an offline HTML report with one histogram per statistic:
+
+```bash
+python mt-sampleqc.py path/to/input.mt path/to/qc-output --bins 50
+```
+
+The local output directory contains `sample_qc.tsv` and
+`sample_qc_histograms.html`. The table has one row per sample, sorted by sample
+ID, with these columns:
+
+| Column | Definition |
+| --- | --- |
+| `s` | Sample ID |
+| `n_snp` | Number of carried SNP alternate allele copies |
+| `n_indel` | Number of carried insertion and deletion alternate allele copies |
+| `mean_gq` | Mean of nonmissing `GQ` values among existing entries |
+| `n_called` | Number of rows with a defined `GT` |
+| `n_not_called` | Number of rows with a missing or filtered genotype entry |
+| `r_ti_tv` | Transition/transversion alternate allele-copy ratio |
+| `r_het_hom_var` | Heterozygous calls divided by homozygous alternate calls; excludes homozygous reference calls |
+
+The input must have variant row keys `locus` and `alleles`, unique nonmissing
+string sample IDs keyed by `s`, call-type `GT`, and numeric `GQ`. The script uses
+all input rows and chromosomes without splitting multiallelic variants or
+applying additional filters. Allele counts follow Hail's sample QC convention:
+`0/1` contributes one alternate copy, `1/1` contributes two, and `1/2` can
+contribute to two allele classes. Haploid calls contribute one allele copy;
+Hail includes haploid alternate calls in its homozygous alternate class.
+
+Mean GQ includes defined quality values even when the corresponding GT is
+missing. Filtered entries are excluded from quality averages. An undefined mean
+or a ratio with a zero denominator is saved as `NA`. Every sample is retained,
+including samples with no calls. `n_called + n_not_called` equals the input row
+count for each sample.
+
+Histograms use the statistic's value on X and the number of samples on Y. Missing
+and nonfinite values are excluded from bins, with plotted/excluded counts shown
+in each title. Use `--bins N` to change the number of bins. The report embeds its
+plotting resources and opens offline. Use `--overwrite` to replace the two known
+output files; other files in the output directory are preserved. Runtime options
+`--tmp-dir` and `-M` / `--spark-memory` follow the other scripts.
+
+Run the focused tests in the activated virtual environment. The integration
+tests explicitly use Hail's local backend and require local Java socket access:
+
+```bash
+python -m unittest discover -s tests -p test_mt_sampleqc.py -v
+```
+
+For a local-backend CLI run, use Hail's backend environment setting:
+
+```bash
+HAIL_QUERY_BACKEND=local python mt-sampleqc.py path/to/input.mt path/to/qc-output
+```
