@@ -125,12 +125,20 @@ class Config:
     strict_annotations: bool
     fill_ref_dp: bool
     fill_ref_pl: bool
+    n_partitions: int
 
 
 def positive_int(value: str) -> int:
     parsed = int(value)
     if parsed < 1:
         raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
+
+
+def non_negative_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative integer")
     return parsed
 
 
@@ -215,13 +223,23 @@ def init_hail(config: Config) -> None:
         hl.get_reference(config.reference).add_sequence(hail_path(config.reference_sequence))
 
 
-def validate_paths(config: Config) -> None:
-    input_vds = local_path(config.input_vds)
+def validate_input_vds(path: str) -> None:
+    input_vds = local_path(path)
     if input_vds is not None:
         if not input_vds.exists():
             raise FileNotFoundError(f"Input VDS does not exist: {input_vds}")
         if not input_vds.is_dir():
             raise NotADirectoryError(f"Input VDS path is not a directory: {input_vds}")
+
+
+def ensure_tmp_dir(path: str) -> None:
+    tmp_dir = local_path(path)
+    if tmp_dir is not None:
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+
+
+def validate_paths(config: Config) -> None:
+    validate_input_vds(config.input_vds)
 
     output_mt = local_path(config.output_mt)
     if output_mt is not None:
@@ -232,9 +250,7 @@ def validate_paths(config: Config) -> None:
             remove_path(output_mt)
         output_mt.parent.mkdir(parents=True, exist_ok=True)
 
-    tmp_dir = local_path(config.tmp_dir)
-    if tmp_dir is not None:
-        tmp_dir.mkdir(parents=True, exist_ok=True)
+    ensure_tmp_dir(config.tmp_dir)
 
 
 def filter_vds_by_allele_count(
@@ -517,10 +533,12 @@ def drop_existing_fields(mt: hl.MatrixTable, fields: Sequence[str]) -> hl.Matrix
     return mt.drop(*fields_to_drop)
 
 
-def matrix_table_from_vds(config: Config) -> hl.MatrixTable:
-    LOGGER.info("=== Reading VDS: %s", config.input_vds)
-    vds = hl.vds.read_vds(hail_path(config.input_vds))
+def dense_mt_from_vds(vds: hl.vds.VariantDataset, config: Config, check_sb_format: bool = True) -> hl.MatrixTable:
+    """Filter, densify and annotate a VDS.
 
+    With check_sb_format=False nothing is computed, only the lazy pipeline is built; vds-estimate-n-partitions.py
+    uses this to read the output schema. The SB format check is the only step that scans the data.
+    """
     vds = filter_vds_by_allele_count(vds, config.max_alleles, config.count_variants)
 
     LOGGER.info("=== Filtering to sites with at least one non-reference genotype")
@@ -528,7 +546,8 @@ def matrix_table_from_vds(config: Config) -> hl.MatrixTable:
 
     LOGGER.info("=== Checking source fields for annotations")
     annotations = resolve_annotations(vds.variant_data, config.annotations, config.strict_annotations)
-    annotations = drop_non_gatk_sb_annotations(vds.variant_data, annotations, config.strict_annotations)
+    if check_sb_format:
+        annotations = drop_non_gatk_sb_annotations(vds.variant_data, annotations, config.strict_annotations)
 
     LOGGER.info("=== Creating dense MatrixTable")
     mt = hl.vds.to_dense_mt(vds)
@@ -559,6 +578,31 @@ def matrix_table_from_vds(config: Config) -> hl.MatrixTable:
     return mt
 
 
+def set_n_partitions(mt: hl.MatrixTable, n_partitions: int, vds_partitions: int) -> hl.MatrixTable:
+    if n_partitions <= vds_partitions:
+        # Merges neighbouring partitions without a shuffle (a no-op if mt already has n_partitions or fewer).
+        # Row filtering leaves partitions unevenly filled, but merging runs of them averages that out.
+        LOGGER.info("=== Coalescing about %d partitions to %d", vds_partitions, n_partitions)
+        return mt.naive_coalesce(n_partitions)
+    LOGGER.warning(
+        "=== Increasing partitions from about %d to %d requires a full shuffle", vds_partitions, n_partitions
+    )
+    return mt.repartition(n_partitions, shuffle=True)
+
+
+def matrix_table_from_vds(config: Config) -> hl.MatrixTable:
+    LOGGER.info("=== Reading VDS: %s", config.input_vds)
+    vds = hl.vds.read_vds(hail_path(config.input_vds))
+    # mt.n_partitions() on the dense MatrixTable would run the densify scan over the whole VDS, so the
+    # variant_data partition count (read from metadata) stands in for it. The dense MatrixTable can have a
+    # few more partitions, because its partitioning comes from joining variant and reference data.
+    vds_partitions = vds.variant_data.n_partitions()
+    mt = dense_mt_from_vds(vds, config)
+    if config.n_partitions == 0:
+        return mt
+    return set_n_partitions(mt, config.n_partitions, vds_partitions)
+
+
 def write_matrix_table(config: Config) -> None:
     start = time.monotonic()
     mt = matrix_table_from_vds(config)
@@ -579,21 +623,8 @@ def configure_logging() -> None:
     )
 
 
-def parse_args(argv: Sequence[str] | None = None) -> Config:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Export a Hail VDS to a filtered, annotated dense Hail MatrixTable. "
-            "Multi-allelic sites are kept (not split)."
-        ),
-    )
-    parser.add_argument(
-        "input_vds",
-        help="Input Hail VDS path or URI.",
-    )
-    parser.add_argument(
-        "output_mt",
-        help="Output Hail MatrixTable path or URI.",
-    )
+def add_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the Hail setup, filter and annotation options shared with vds-estimate-n-partitions.py."""
     parser.add_argument(
         "--reference",
         default="GRCh38",
@@ -672,6 +703,71 @@ def parse_args(argv: Sequence[str] | None = None) -> Config:
         action="store_true",
         help="Keep the gvcf_info entry field in the output MatrixTable. Can cause issues with exporting VCFs.",
     )
+
+
+def build_config(
+    args: argparse.Namespace,
+    *,
+    output_mt: str,
+    count_variants: bool,
+    overwrite: bool,
+    describe: bool,
+    n_partitions: int,
+) -> Config:
+    if args.no_annotations:
+        annotations: tuple[str, ...] = ()
+    elif args.annotations is not None:
+        annotations = args.annotations
+    else:
+        annotations = DEFAULT_ANNOTATIONS
+
+    return Config(
+        input_vds=args.input_vds,
+        output_mt=output_mt,
+        reference=args.reference,
+        reference_sequence=args.reference_sequence,
+        tmp_dir=args.tmp_dir,
+        spark_memory=args.spark_memory,
+        max_alleles=args.max_alleles,
+        drop_gvcf_info=not args.keep_gvcf_info,
+        count_variants=count_variants,
+        overwrite=overwrite,
+        describe=describe,
+        annotations=annotations,
+        # An explicitly requested list is always strict.
+        strict_annotations=args.strict_annotations or args.annotations is not None,
+        fill_ref_dp=not args.no_fill_ref_dp,
+        fill_ref_pl=not args.no_fill_ref_pl,
+        n_partitions=n_partitions,
+    )
+
+
+def parse_args(argv: Sequence[str] | None = None) -> Config:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Export a Hail VDS to a filtered, annotated dense Hail MatrixTable. "
+            "Multi-allelic sites are kept (not split)."
+        ),
+    )
+    parser.add_argument(
+        "input_vds",
+        help="Input Hail VDS path or URI.",
+    )
+    parser.add_argument(
+        "output_mt",
+        help="Output Hail MatrixTable path or URI.",
+    )
+    add_pipeline_arguments(parser)
+    parser.add_argument(
+        "--n-partitions",
+        type=non_negative_int,
+        default=0,
+        help=(
+            "Number of partitions of the output MatrixTable. Fewer than the VDS variant_data partitions are "
+            "coalesced without a shuffle, more require a full shuffle. Use vds-estimate-n-partitions.py to pick "
+            "a value. Default: 0 (keep the partitioning of the densified VDS)."
+        ),
+    )
     parser.add_argument(
         "--count_variants",
         action="store_true",
@@ -688,31 +784,13 @@ def parse_args(argv: Sequence[str] | None = None) -> Config:
         help="Print the final MatrixTable schema before writing.",
     )
     args = parser.parse_args(argv)
-
-    if args.no_annotations:
-        annotations: tuple[str, ...] = ()
-    elif args.annotations is not None:
-        annotations = args.annotations
-    else:
-        annotations = DEFAULT_ANNOTATIONS
-
-    return Config(
-        input_vds=args.input_vds,
+    return build_config(
+        args,
         output_mt=args.output_mt,
-        reference=args.reference,
-        reference_sequence=args.reference_sequence,
-        tmp_dir=args.tmp_dir,
-        spark_memory=args.spark_memory,
-        max_alleles=args.max_alleles,
-        drop_gvcf_info=not args.keep_gvcf_info,
         count_variants=args.count_variants,
         overwrite=args.overwrite,
         describe=args.describe,
-        annotations=annotations,
-        # An explicitly requested list is always strict.
-        strict_annotations=args.strict_annotations or args.annotations is not None,
-        fill_ref_dp=not args.no_fill_ref_dp,
-        fill_ref_pl=not args.no_fill_ref_pl,
+        n_partitions=args.n_partitions,
     )
 
 
