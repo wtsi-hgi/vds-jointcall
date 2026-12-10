@@ -126,6 +126,7 @@ class Config:
     fill_ref_dp: bool
     fill_ref_pl: bool
     n_partitions: int
+    regions: str | None = None
 
 
 def positive_int(value: str) -> int:
@@ -241,6 +242,14 @@ def ensure_tmp_dir(path: str) -> None:
 def validate_paths(config: Config) -> None:
     validate_input_vds(config.input_vds)
 
+    if config.regions is not None:
+        regions = local_path(config.regions)
+        if regions is not None:
+            if not regions.exists():
+                raise FileNotFoundError(f"Regions BED file does not exist: {regions}")
+            if not regions.is_file():
+                raise IsADirectoryError(f"Regions BED path is not a file: {regions}")
+
     output_mt = local_path(config.output_mt)
     if output_mt is not None:
         if output_mt.exists():
@@ -251,6 +260,42 @@ def validate_paths(config: Config) -> None:
         output_mt.parent.mkdir(parents=True, exist_ok=True)
 
     ensure_tmp_dir(config.tmp_dir)
+
+
+def filter_vds_to_regions(
+    vds: hl.vds.VariantDataset,
+    regions_path: str,
+    count_variants: bool,
+    *,
+    materialize_regions: bool = True,
+) -> hl.vds.VariantDataset:
+    LOGGER.info("=== Filtering to regions from BED: %s", regions_path)
+    LOGGER.info(
+        "=== Reference data ref_block_max_length: %s",
+        "present" if "ref_block_max_length" in vds.reference_data.globals else "absent",
+    )
+    LOGGER.info("=== Regions lookup retains all reference blocks; densification will scan reference data")
+
+    start = time.monotonic()
+    regions = hl.import_bed(hail_path(regions_path), reference_genome=vds.reference_genome).select()
+    LOGGER.info("=== BED import setup completed in %.1f seconds (lazy)", time.monotonic() - start)
+    if materialize_regions:
+        # Temporary diagnostics: force BED loading once and reuse it for the distributed lookup.
+        start = time.monotonic()
+        regions = regions.persist()
+        n_intervals = regions.count()
+        LOGGER.info(
+            "=== BED loaded and persisted: %d intervals in %.1f seconds (includes persistence)",
+            n_intervals,
+            time.monotonic() - start,
+        )
+
+    variant_data = vds.variant_data
+    variant_data = variant_data.filter_rows(hl.is_defined(regions[variant_data.locus]))
+    if count_variants:
+        LOGGER.info("=== Total variants in VDS after regions filter: %d", variant_data.count_rows())
+    # Keep reference blocks starting outside the intervals: they can cover retained variant loci.
+    return hl.vds.VariantDataset(vds.reference_data, variant_data)
 
 
 def filter_vds_by_allele_count(
@@ -536,9 +581,12 @@ def drop_existing_fields(mt: hl.MatrixTable, fields: Sequence[str]) -> hl.Matrix
 def dense_mt_from_vds(vds: hl.vds.VariantDataset, config: Config, check_sb_format: bool = True) -> hl.MatrixTable:
     """Filter, densify and annotate a VDS.
 
-    With check_sb_format=False nothing is computed, only the lazy pipeline is built; vds-estimate-n-partitions.py
-    uses this to read the output schema. The SB format check is the only step that scans the data.
+    With check_sb_format=False and count_variants disabled, only the lazy pipeline is built;
+    vds-estimate-n-partitions.py uses this to read the output schema. Normal execution also materializes
+    BED regions for timing, and the SB format check can scan variant data.
     """
+    if config.regions is not None:
+        vds = filter_vds_to_regions(vds, config.regions, config.count_variants, materialize_regions=True)
     vds = filter_vds_by_allele_count(vds, config.max_alleles, config.count_variants)
 
     LOGGER.info("=== Filtering to sites with at least one non-reference genotype")
@@ -598,9 +646,9 @@ def matrix_table_from_vds(config: Config) -> hl.MatrixTable:
     # few more partitions, because its partitioning comes from joining variant and reference data.
     vds_partitions = vds.variant_data.n_partitions()
     mt = dense_mt_from_vds(vds, config)
-    if config.n_partitions == 0:
-        return mt
-    return set_n_partitions(mt, config.n_partitions, vds_partitions)
+    if config.n_partitions != 0:
+        mt = set_n_partitions(mt, config.n_partitions, vds_partitions)
+    return mt
 
 
 def write_matrix_table(config: Config) -> None:
@@ -713,6 +761,7 @@ def build_config(
     overwrite: bool,
     describe: bool,
     n_partitions: int,
+    regions: str | None = None,
 ) -> Config:
     if args.no_annotations:
         annotations: tuple[str, ...] = ()
@@ -739,6 +788,7 @@ def build_config(
         fill_ref_dp=not args.no_fill_ref_dp,
         fill_ref_pl=not args.no_fill_ref_pl,
         n_partitions=n_partitions,
+        regions=regions,
     )
 
 
@@ -758,6 +808,16 @@ def parse_args(argv: Sequence[str] | None = None) -> Config:
         help="Output Hail MatrixTable path or URI.",
     )
     add_pipeline_arguments(parser)
+    parser.add_argument(
+        "--regions",
+        default=None,
+        metavar="BED",
+        help=(
+            "Keep variants whose start locus is inside any interval in this BED file (path or URI; "
+            "compressed .bed.bgz is supported). Coordinates are zero-based, end-exclusive and contig names "
+            "must match the VDS reference genome. Default: no regions filter."
+        ),
+    )
     parser.add_argument(
         "--n-partitions",
         type=non_negative_int,
@@ -791,6 +851,7 @@ def parse_args(argv: Sequence[str] | None = None) -> Config:
         overwrite=args.overwrite,
         describe=args.describe,
         n_partitions=args.n_partitions,
+        regions=args.regions,
     )
 
 

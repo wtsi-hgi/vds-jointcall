@@ -80,6 +80,21 @@ value per alternate allele (VCF `Number=A`). `bcftools norm -m-` splits them aut
 `hl.split_multi_hts` use `info.AS_X[a_index - 1]`, because Hail does not re-index row `info` arrays.
 Densifying scans all reference blocks, so expect a longer runtime than a sparse export.
 
+Use `--regions BED` to keep only variants whose start position falls inside any interval in a BED file:
+
+```bash
+python3 vds-to-mt.py path/to/input.vds path/to/output.mt \
+  --regions artifacts/gnomad_common_sites/af_gt_0.05_all.bed
+```
+
+BED coordinates are zero-based and end-exclusive: `chr1 10108 10109` selects the one-based position
+`chr1:10109`. Contig names and coordinates must match the VDS reference genome. Local paths and
+Hail-supported URIs are accepted, including compressed `.bed.bgz` files. Filtering happens before
+densification and annotation; reference blocks are preserved for correct hom-ref genotypes.
+The BED is matched against variant loci using a distributed interval-table lookup; all reference blocks are retained.
+Temporary diagnostics log whether `ref_block_max_length` is present and time BED loading and persistence for reuse.
+The existing allele-count and non-reference filters still apply. Without `--regions`, all regions are considered.
+
 `--reference-sequence` registers a reference FASTA with Hail; the export itself does not need it:
 
 ```bash
