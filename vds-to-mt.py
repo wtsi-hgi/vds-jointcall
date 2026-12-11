@@ -13,6 +13,7 @@ import logging
 import os
 import shutil
 import sys
+import textwrap
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -797,6 +798,15 @@ def parse_args(argv: Sequence[str] | None = None) -> Config:
         description=(
             "Export a Hail VDS to a filtered, annotated dense Hail MatrixTable. "
             "Multi-allelic sites are kept (not split)."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="\n\n".join(
+            textwrap.fill(section)
+            for section in (
+                "Default annotations (GT is required; other annotations with missing source fields are skipped):",
+                "Variant-level (row INFO fields): " + ", ".join(a.name for a in ANNOTATIONS if a.kind == "info"),
+                "Genotype-level (entry fields): " + ", ".join(a.name for a in ANNOTATIONS if a.kind == "entry"),
+            )
         ),
     )
     parser.add_argument(
